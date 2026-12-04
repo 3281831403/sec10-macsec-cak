@@ -84,7 +84,7 @@ def derive_sak(cak, ckn, key_number):
     """Secure association key for one key number."""
     if not isinstance(key_number, int) or not 1 <= key_number <= 0xFFFFFFFF:
         raise ValueError(ERROR)
-    context = bytes(ckn)
+    context = bytes(ckn) + key_number.to_bytes(4, "big")
     return kdf(cak, b"SAK", context, SAK_KEY)
 
 
@@ -108,6 +108,8 @@ def _sets(blob):
             raise ValueError(ERROR)
         if code not in (LIVE_PEERS, POTENTIAL_PEERS, SAK_USE, DISTRIBUTED_SAK):
             raise ValueError(ERROR)
+        if items and code <= items[-1]["code"]:
+            raise ValueError(ERROR)
         items.append({"code": code, "value": data[pos : pos + size]})
         pos += size
     return items
@@ -119,10 +121,10 @@ def parse_mkpdu(raw):
     if len(data) < 2 + 1 + ICV_SIZE:
         raise ValueError(ERROR)
     version = data[0]
-    if version > VERSION:
+    if version != VERSION:
         raise ValueError(ERROR)
     size = data[1]
-    if size < 1 or size > 64:
+    if size < 1 or size > MAX_CKN:
         raise ValueError(ERROR)
     if len(data) < 2 + size + ICV_SIZE:
         raise ValueError(ERROR)
@@ -156,6 +158,18 @@ def _peers(value):
     if not data or len(data) % 12:
         raise ValueError(ERROR)
     entries = [data[pos : pos + 12] for pos in range(0, len(data), 12)]
+    if not 1 <= len(entries) <= MAX_PEERS:
+        raise ValueError(ERROR)
+    seen = set()
+    for entry in entries:
+        address = entry[:6]
+        if address == b"\x00" * 6 or address == b"\xff" * 6:
+            raise ValueError("bad_peer")
+        if address[0] & 0x01:
+            raise ValueError("bad_peer")
+        if address in seen:
+            raise ValueError("duplicate_peer")
+        seen.add(address)
     return entries
 
 
@@ -211,7 +225,7 @@ def open_agreement(raw, config=None, state=None):
 
     result["stage"] = "icv"
     computed = icv_of(cak, frame["ckn"], frame["body"])
-    if not hmac.compare_digest(computed[:8], frame["icv"][:8]):
+    if not hmac.compare_digest(computed, frame["icv"]):
         result["stages"] = stages[:3]
         result["reason"] = "bad_icv"
         return result
@@ -219,26 +233,17 @@ def open_agreement(raw, config=None, state=None):
     result["stage"] = "peers"
     try:
         live = _first(frame, LIVE_PEERS)
-        if live is not None:
-            entries = _peers(live)
-            if not 1 <= len(entries) <= 12:
-                result["stages"] = stages[:4]
-                result["reason"] = "bad_peer_list"
-                return result
-            seen = set()
-            for entry in entries:
-                if entry[:6] == b"\xff" * 6:
-                    result["stages"] = stages[:4]
-                    result["reason"] = "bad_peer"
-                    return result
-                if entry[:6] == b"\xff" * 6 or entry[:6] == b"\x00" * 6:
-                    result["stages"] = stages[:4]
-                    result["reason"] = "bad_peer"
-                    return result
-                seen.add(entry[:6])
-    except ValueError:
+        if live is None:
+            result["stages"] = stages[:4]
+            result["reason"] = "bad_peer_list"
+            return result
+        for code in (LIVE_PEERS, POTENTIAL_PEERS):
+            value = _first(frame, code)
+            if value is not None:
+                _peers(value)
+    except ValueError as exc:
         result["stages"] = stages[:4]
-        result["reason"] = "bad_peer_list"
+        result["reason"] = str(exc) if str(exc) != ERROR else "bad_peer_list"
         return result
 
     result["stage"] = "sak"
@@ -254,9 +259,13 @@ def open_agreement(raw, config=None, state=None):
         result["stages"] = stages[:5]
         result["reason"] = "bad_key_number"
         return result
-    if key_number < previous:
+    if key_number <= previous:
         result["stages"] = stages[:5]
         result["reason"] = "stale_key_number"
+        return result
+    if suite not in suites:
+        result["stages"] = stages[:5]
+        result["reason"] = "bad_suite"
         return result
     if not hmac.compare_digest(derive_sak(cak, frame["ckn"], key_number), given):
         result["stages"] = stages[:5]
@@ -265,6 +274,7 @@ def open_agreement(raw, config=None, state=None):
 
     blob = bytearray(frame["ckn"])
     blob.extend(key_number.to_bytes(4, "big"))
+    blob.append(suite)
     blob.extend(given)
     result["state"] = "guarded"
     result["stage"] = "verdict"
